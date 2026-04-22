@@ -52,7 +52,9 @@ from spai.utils import (
     save_checkpoint,
     get_grad_norm,
     find_pretrained_checkpoints,
-    inf_nan_to_num
+    inf_nan_to_num,
+    load_checkpoint,
+    auto_resume_helper
 )
 from spai.models import losses
 from spai import metrics
@@ -64,8 +66,53 @@ try:
 except ImportError:
     amp = None
 
+try:
+    import wandb
+except ImportError:
+    wandb = None
+
 cv2.setNumThreads(1)
 logger: Optional[logging.Logger] = None
+
+
+class SafeLogger:
+    def __init__(self, obj=None, is_wandb=False):
+        self.obj = obj
+        self.is_wandb = is_wandb
+
+    def __getitem__(self, key):
+        return SafeLoggerItem(self.obj, key, self.is_wandb)
+
+    def __setitem__(self, key, value):
+        if self.obj is not None:
+            if self.is_wandb:
+                self.obj.log({key: value})
+            else:
+                self.obj[key] = value
+
+    def sync(self):
+        if self.obj is not None and hasattr(self.obj, "sync"):
+            self.obj.sync()
+
+
+class SafeLoggerItem:
+    def __init__(self, obj, key, is_wandb):
+        self.obj = obj
+        self.key = key
+        self.is_wandb = is_wandb
+
+    def append(self, value, step=None):
+        if self.obj is not None:
+            if self.is_wandb:
+                if step is not None:
+                    self.obj.log({self.key: value}, step=step)
+                else:
+                    self.obj.log({self.key: value})
+            else:
+                if step is not None:
+                    self.obj[self.key].append(value, step=step)
+                else:
+                    self.obj[self.key].append(value)
 
 
 @click.group()
@@ -162,7 +209,7 @@ def train(
         "learning_rate": learning_rate,
         "data_path": str(data_path),
         "csv_root_dir": str(csv_root_dir),
-        "lmdb_path": str(lmdb_path),
+        "lmdb_path": str(lmdb_path) if lmdb_path is not None else None,
         "pretrained": str(pretrained) if pretrained is not None else None,
         "resume": resume,
         "accumulation_steps": accumulation_steps,
@@ -224,10 +271,33 @@ def train(
         config, logger, is_pretrain=False, is_test=False
     )
 
-    neptune_run = neptune.init_run(
-        name=config.TAG,
-        tags=["mfm", "train", config.TRAIN.MODE, data_path.stem]
-    )
+    # Initialize Logger (Wandb preferred, fallback to Neptune or No-Op)
+    raw_logger_obj = None
+    is_wandb = False
+    if wandb is not None:
+        try:
+            wandb.init(
+                project="spai",
+                name=config.TAG,
+                config=config
+            )
+            raw_logger_obj = wandb
+            is_wandb = True
+        except Exception as e:
+            logger.warning(f"Failed to initialize Wandb: {e}")
+
+    if raw_logger_obj is None:
+        try:
+            import neptune
+            raw_logger_obj = neptune.init_run(
+                name=config.TAG,
+                tags=["mfm", "train", config.TRAIN.MODE, data_path.stem]
+            )
+            is_wandb = False
+        except Exception as e:
+            logger.warning(f"Failed to initialize Neptune: {e}")
+
+    neptune_run = SafeLogger(raw_logger_obj, is_wandb=is_wandb)
 
     logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
     model = build_cls_model(config)
@@ -254,6 +324,16 @@ def train(
     else:
         model_without_ddp.unfreeze_backbone()
         logger.info(f"No pretrained model. Backbone parameters are trainable.")
+
+    if isinstance(config.MODEL.RESUME, str) and config.MODEL.RESUME != '':
+        max_accuracy = load_checkpoint(config, model_without_ddp, optimizer, lr_scheduler, logger)
+    elif config.TRAIN.AUTO_RESUME or config.MODEL.RESUME is True:
+        resume_file = auto_resume_helper(config.OUTPUT, logger)
+        if resume_file:
+            config.defrost()
+            config.MODEL.RESUME = resume_file
+            config.freeze()
+            max_accuracy = load_checkpoint(config, model_without_ddp, optimizer, lr_scheduler, logger)
 
     test_datasets_names, test_datasets, test_loaders = build_loader_test(config, logger)
 

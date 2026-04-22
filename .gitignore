@@ -137,3 +137,9 @@ weights
 .DS_Store
 output/
 pretrains/
+output_*/
+datasets/
+scratch/
+wandb/
+--dataset-dir
+--output-csv
