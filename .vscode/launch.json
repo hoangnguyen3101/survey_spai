@@ -1,0 +1,28 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug SPAI Train (1 step)",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "/home/hoangnv/miniconda3/envs/spai/bin/python",
+            "program": "/home/hoangnv/Frauddetection/spai/spai/__main__.py",
+            "args": [
+                "train",
+                "--cfg", "configs/spai.yaml",
+                "--amp-opt-level", "O0",
+                "--batch-size", "1",
+                "--output", "/home/hoangnv/Frauddetection/spai/output/debug_run",
+                "--tag", "debug",
+                "--data-path", "/home/hoangnv/Frauddetection/spai/datasets/document_train_normalized/document_train_val.csv",
+                "--opt", "DATA.NUM_WORKERS", "0",
+                "--opt", "DATA.VAL_BATCH_SIZE", "1",
+                "--opt", "TRAIN.EPOCHS", "1"
+            ],
+            "cwd": "/home/hoangnv/Frauddetection/spai",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "envFile": "/home/hoangnv/Frauddetection/spai/.env"
+        }
+    ]
+}

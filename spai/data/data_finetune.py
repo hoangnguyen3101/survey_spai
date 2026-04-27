@@ -56,8 +56,8 @@ class CSVDataset(torch.utils.data.Dataset):
         views_generator: Optional[Callable[[Image.Image], tuple[Image.Image, ...]]] = None
     ):
         super().__init__()
-        self.csv_path: pathlib.Path = csv_path
-        self.csv_root_path: pathlib.Path = csv_root_path
+        self.csv_path: pathlib.Path = pathlib.Path(csv_path).resolve()
+        self.csv_root_path: pathlib.Path = pathlib.Path(csv_root_path).resolve()
         self.split: str = split
         self.path_column: str = path_column
         self.split_column: str = split_column
@@ -107,7 +107,7 @@ class CSVDataset(torch.utils.data.Dataset):
             self.entries[idx][self.path_column], channels=3
         )
         label: int = int(self.entries[idx][self.class_column])
-
+ 
         # Generate multiple views of an image either through a provided views generation
         # function or through multiple augmentations of the image.
         if self.views_generator is not None:
@@ -117,6 +117,10 @@ class CSVDataset(torch.utils.data.Dataset):
                 self.transform(image=v)["image"] for v in augmented_views
             ]
         else:
+            # [CƠ CHẾ MULTIPLE VIEWS] 
+            # Thay vì resize nguyên tấm ảnh lớn làm mất dấu vết AI, model lặp 'self.views' lần (VD: 4 lần).
+            # Mỗi vòng lặp gọi 'self.transform' để cắt ngẫu nhiên ra 1 mảnh 224x224.
+            # Kết quả là ta có 4 mảnh ngẫu nhiên giữ nguyên độ phân giải pixel gốc.
             img: np.ndarray = np.array(img_obj)
             augmented_views: list[torch.Tensor] = []
             for _ in range(self.views):
@@ -125,6 +129,7 @@ class CSVDataset(torch.utils.data.Dataset):
         # Either concatenate the views in a single big image, or provide them stacked
         # into a new tensor dimension.
         if self.concatenate_views_horizontally:
+            # Nối đuôi 4 tensor mảnh cắt (3, 224, 224) theo chiều ngang -> Tensor dài (3, 224, 896)
             augmented_img: torch.Tensor = torch.cat(augmented_views, dim=-1)
             augmented_img = augmented_img.unsqueeze(dim=0)
         else:
@@ -351,7 +356,7 @@ def build_loader_finetune(config, logger):
         pin_memory=config.DATA.PIN_MEMORY,
         drop_last=True,
         shuffle=True,
-        prefetch_factor=config.DATA.PREFETCH_FACTOR
+        prefetch_factor=config.DATA.PREFETCH_FACTOR if config.DATA.NUM_WORKERS > 0 else None
     )
     data_loader_val = DataLoader(
         dataset_val,
@@ -359,13 +364,16 @@ def build_loader_finetune(config, logger):
         num_workers=config.DATA.NUM_WORKERS,
         pin_memory=config.DATA.PIN_MEMORY,
         drop_last=False,
-        prefetch_factor=config.DATA.VAL_PREFETCH_FACTOR  or config.DATA.PREFETCH_FACTOR,
+        prefetch_factor=(config.DATA.VAL_PREFETCH_FACTOR or config.DATA.PREFETCH_FACTOR) if config.DATA.NUM_WORKERS > 0 else None,
         collate_fn=(torch.utils.data.default_collate
                     if not config.MODEL.RESOLUTION_MODE == "arbitrary"
                     else image_enlisting_collate_fn)
     )
 
-    # Setup mixup / cutmix
+    # [NHÓM 4] BIẾN ĐỔI MỨC LÔ DỮ LIỆU (Batch-level Augmentation)
+    # Mixup: Trộn mờ 2 bức ảnh khác nhau đè lên nhau.
+    # CutMix: Cắt 1 mảng vuông của ảnh này dán đè lên ảnh kia.
+    # Xử lý ở DataLoader thay vì transform vì nó cần tương tác giữa 2 ảnh khác biệt.
     mixup_fn = None
     mixup_active: bool = (config.AUG.MIXUP > 0
                           or config.AUG.CUTMIX > 0.
@@ -413,11 +421,11 @@ def build_loader_test(
                 dummy_csv_dir = pathlib.Path("./outputs")
             entries: list[dict[str, str]] = [
                 {
-                    "image": str(file_path.name),
+                    "image": str(file_path.relative_to(input_path)),
                     "split": split,
                     "class": "1"  # TODO: Remove csv requirement for dummy ground-truth.
                 }
-                for file_path in input_path.iterdir() if filetype.is_image(file_path)
+                for file_path in input_path.rglob('*') if file_path.is_file() and filetype.is_image(file_path)
             ]
             dummy_csv_path: pathlib.Path = dummy_csv_dir / f"{input_path.stem}.csv"
             data_utils.write_csv_file(entries, dummy_csv_path, delimiter=",")
@@ -573,6 +581,9 @@ def build_transform(is_train, config) -> Callable[[np.ndarray], np.ndarray]:
     if is_train:  # Training augmentations
         transforms_list = []
 
+        # [NHÓM 1] CẮT ẢNH BẢO TOÀN PIXEL GỐC (Crop instead of Resize)
+        # Trong Fraud Detection, TUYỆT ĐỐI KHÔNG dùng Resize vì nội suy sẽ xóa mất dấu vết nhiễu của AI.
+        # Thay vào đó, chèn thêm viền (Pad) và cắt ngẫu nhiên (RandomCrop) 1 mảng 224x224 để giữ nguyên pixel.
         if config.AUG.MIN_CROP_AREA == config.AUG.MAX_CROP_AREA:
             transforms_list.append(
                 A.PadIfNeeded(min_height=config.DATA.IMG_SIZE, min_width=config.DATA.IMG_SIZE)
@@ -585,6 +596,9 @@ def build_transform(is_train, config) -> Callable[[np.ndarray], np.ndarray]:
                 A.RandomResizedCrop(size=(config.DATA.IMG_SIZE, config.DATA.IMG_SIZE),
                                     scale=(config.AUG.MIN_CROP_AREA, config.AUG.MAX_CROP_AREA))
             )
+            
+        # [NHÓM 2] BIẾN ĐỔI HÌNH HỌC (Spatial Transforms)
+        # Bao gồm: Lật trái phải, lật trên dưới, và xoay ảnh ngẫu nhiên.
         transforms_list.extend([
             A.HorizontalFlip(p=config.AUG.HORIZONTAL_FLIP_PROB),
             A.VerticalFlip(p=config.AUG.VERTICAL_FLIP_PROB),
@@ -598,6 +612,9 @@ def build_transform(is_train, config) -> Callable[[np.ndarray], np.ndarray]:
             transforms_list.append(
                 A.Resize(height=config.DATA.IMG_SIZE, width=config.DATA.IMG_SIZE)
             )
+            
+        # [NHÓM 3] PHÁ HỦY CHẤT LƯỢNG ĐIỂM ẢNH (Pixel-level Corruptions)
+        # Ép model phải nhận diện ảnh giả trong điều kiện khắc nghiệt: Mờ, Nhiễu, Sai màu, Ép nén vỡ hạt.
         transforms_list.extend([
             A.GaussianBlur(blur_limit=(3, 9),
                            sigma_limit=(0.01, 0.5),

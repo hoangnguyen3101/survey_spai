@@ -133,7 +133,7 @@ dmypy.json
 
 # custom
 .neptune
-weights
+weights/
 .DS_Store
 output/
 pretrains/
@@ -143,3 +143,21 @@ scratch/
 wandb/
 --dataset-dir
 --output-csv
+
+# Debug / temporary images
+debug_*.png
+combined_debug_report.png
+fft_*.png
+spai_pipeline_*.png
+tea_debug.log
+
+# Large files
+*.pdf
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Environment
+.env
+.codex

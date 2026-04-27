@@ -26,6 +26,12 @@ from torchvision.io import read_image
 
 from spai.data import filestorage
 
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
+
 
 class DataReader:
 

@@ -604,7 +604,19 @@ def infer(
     logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
     model = build_cls_model(config)
     model.cuda()
-    load_pretrained(config, model, logger,  checkpoint_path=model_ckpt, verbose=False)
+
+    # Detect if checkpoint is a full training checkpoint (has 'epoch' key)
+    # or a pretrained backbone (no 'epoch' key).
+    _ckpt_probe = torch.load(model_ckpt, map_location='cpu', weights_only=False)
+    if 'epoch' in _ckpt_probe:
+        logger.info(f"Loading FULL training checkpoint: {model_ckpt} (epoch {_ckpt_probe['epoch']})")
+        msg = model.load_state_dict(_ckpt_probe['model'], strict=False)
+        logger.info(msg)
+    else:
+        logger.info(f"Loading pretrained backbone: {model_ckpt}")
+        load_pretrained(config, model, logger, checkpoint_path=model_ckpt, verbose=False)
+    del _ckpt_probe
+    torch.cuda.empty_cache()
 
     # Infer predictions and compute performance metrics (only on csv inputs with ground-truths).
     for test_data_loader, test_dataset, test_data_name, input_path in zip(test_loaders,
