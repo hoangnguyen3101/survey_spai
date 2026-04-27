@@ -152,6 +152,134 @@ class BCESupConWithLogits(nn.Module):
                 + self.supcon_alpha * self.supcon(features, labels, mask))
 
 
+class DomainAwareSupConLoss(nn.Module):
+    """Supervised Contrastive Loss with domain-aware masking.
+
+    Designed for forensic fraud detection where the 'Real' class contains
+    multiple visually distinct domains (e.g., Camera photos and Scanned documents).
+
+    Masking rules:
+      - Positive pairs (attract): same domain (cam-cam, scan-scan, fake-fake)
+      - Negative pairs (repel):   different class (real vs fake)
+      - Ignored pairs:            same class but different domain (cam-scan)
+
+    This preserves domain-specific forensic features (sensor noise for camera,
+    halftone patterns for scan) while ensuring all Real domains stay far from Fake.
+    """
+
+    def __init__(
+        self,
+        temperature: float = 0.07,
+        base_temperature: float = 0.07,
+        normalize_features: bool = True
+    ):
+        super().__init__()
+        self.temperature = temperature
+        self.base_temperature = base_temperature
+        self.normalize_features = normalize_features
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        class_labels: torch.Tensor,
+        domain_labels: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute domain-aware contrastive loss.
+
+        Args:
+            features: Feature vectors of shape [bsz, feat_dim].
+            class_labels: Binary class labels [bsz] — 0=Real, 1=Fake.
+            domain_labels: Domain labels [bsz] — 0=Camera, 1=Scan, 2=Fake.
+
+        Returns:
+            A scalar loss value.
+        """
+        device = features.device
+        batch_size = features.shape[0]
+
+        if self.normalize_features:
+            features = F.normalize(features, dim=1)
+
+        # Compute cosine similarity matrix scaled by temperature.
+        sim_matrix = torch.matmul(features, features.T) / self.temperature
+
+        # For numerical stability.
+        logits_max, _ = sim_matrix.max(dim=1, keepdim=True)
+        logits = sim_matrix - logits_max.detach()
+
+        # Build masks from labels.
+        class_labels = class_labels.contiguous().view(-1, 1)
+        domain_labels = domain_labels.contiguous().view(-1, 1)
+
+        same_class = torch.eq(class_labels, class_labels.T).float()    # 1 if same class
+        same_domain = torch.eq(domain_labels, domain_labels.T).float()  # 1 if same domain
+
+        # Positive mask: same domain → attract (cam-cam, scan-scan, fake-fake).
+        pos_mask = same_domain
+
+        # Ignore mask: same class BUT different domain (cam↔scan) → neither attract nor repel.
+        ignore_mask = same_class * (1 - same_domain)
+
+        # Active mask: all pairs EXCEPT ignored ones.
+        active_mask = 1 - ignore_mask
+
+        # Remove self-contrast diagonal.
+        self_mask = torch.eye(batch_size, dtype=torch.float32, device=device)
+        pos_mask = pos_mask * (1 - self_mask)
+        active_mask = active_mask * (1 - self_mask)
+
+        # Compute log probability over active pairs only.
+        exp_logits = torch.exp(logits) * active_mask
+        log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True) + 1e-12)
+
+        # Mean log-prob over positive pairs.
+        pos_count = pos_mask.sum(1)
+        pos_count = torch.where(pos_count < 1e-6, torch.ones_like(pos_count), pos_count)
+        mean_log_prob_pos = (pos_mask * log_prob).sum(1) / pos_count
+
+        # Final loss.
+        loss = -(self.temperature / self.base_temperature) * mean_log_prob_pos
+        loss = loss.mean()
+
+        return loss
+
+
+class BCEDomainAwareSupCon(nn.Module):
+    """Combined BCE + Domain-Aware Supervised Contrastive Loss.
+
+    Loss = BCE(logits, labels) + alpha * DomainAwareSupCon(features, class_labels, domain_labels)
+    """
+
+    def __init__(
+        self,
+        supcon_alpha: float = 0.2,
+        temperature: float = 0.07,
+        base_temperature: float = 0.07
+    ):
+        super().__init__()
+        self.bce = nn.BCEWithLogitsLoss()
+        self.domain_supcon = DomainAwareSupConLoss(temperature, base_temperature)
+        self.supcon_alpha = supcon_alpha
+
+    def forward(
+        self,
+        predictions: torch.Tensor,
+        features: torch.Tensor,
+        class_labels: torch.Tensor,
+        domain_labels: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Args:
+            predictions: Logits [bsz] — output of classifier head.
+            features: Feature vectors [bsz, feat_dim] — before classifier head.
+            class_labels: Binary labels [bsz] — 0=Real, 1=Fake.
+            domain_labels: Domain labels [bsz] — 0=Camera, 1=Scan, 2=Fake.
+        """
+        bce_loss = self.bce(predictions, class_labels)
+        supcon_loss = self.domain_supcon(features, class_labels, domain_labels)
+        return bce_loss + self.supcon_alpha * supcon_loss
+
+
 def build_loss(config) -> nn.Module:
     # if config.AUG.MIXUP > 0.:
     #     # smoothing is handled with mixup label transform
@@ -163,6 +291,8 @@ def build_loss(config) -> nn.Module:
 
     if config.TRAIN.LOSS == "bce_supcont":
        criterion = BCESupConWithLogits()
+    elif config.TRAIN.LOSS == "bce_domain_supcont":
+        criterion = BCEDomainAwareSupCon()
     elif config.TRAIN.LOSS == "bce":
         criterion = nn.BCEWithLogitsLoss()
     elif config.TRAIN.LOSS == "triplet":
@@ -173,3 +303,4 @@ def build_loss(config) -> nn.Module:
         raise RuntimeError(f"Unknown loss type: {config.TRAIN.LOSS}")
 
     return criterion
+

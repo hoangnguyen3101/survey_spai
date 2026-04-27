@@ -50,6 +50,7 @@ class CSVDataset(torch.utils.data.Dataset):
         path_column: str = "image",
         split_column: str = "split",
         class_column: str = "class",
+        domain_column: str = "domain",
         views: int = 1,
         concatenate_views_horizontally: bool = False,
         lmdb_storage: Optional[pathlib.Path] = None,
@@ -62,6 +63,7 @@ class CSVDataset(torch.utils.data.Dataset):
         self.path_column: str = path_column
         self.split_column: str = split_column
         self.class_column: str = class_column
+        self.domain_column: str = domain_column
         self.transform = transform
         self.views: int = views
         self.views_generator: Optional[
@@ -107,6 +109,7 @@ class CSVDataset(torch.utils.data.Dataset):
             self.entries[idx][self.path_column], channels=3
         )
         label: int = int(self.entries[idx][self.class_column])
+        domain: int = int(self.entries[idx].get(self.domain_column, -1))
  
         # Generate multiple views of an image either through a provided views generation
         # function or through multiple augmentations of the image.
@@ -138,7 +141,7 @@ class CSVDataset(torch.utils.data.Dataset):
         # Cleanup resources.
         img_obj.close()
 
-        return augmented_img, np.array(label, dtype=float), idx
+        return augmented_img, np.array(label, dtype=float), idx, domain
 
     def get_classes_num(self) -> int:
         return self.num_classes
@@ -723,11 +726,13 @@ def unpack_sequence(values: np.ndarray, offsets: np.ndarray, index: int) -> np.n
 
 
 def image_enlisting_collate_fn(
-    batch: Iterable[tuple[torch.Tensor, np.ndarray, int]]
-) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+    batch: Iterable[tuple[torch.Tensor, np.ndarray, int, int]]
+) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Collate function that enlists its entries."""
     return (
         [torch.utils.data.default_collate([s[0]]) for s in batch],
         torch.utils.data.default_collate([s[1] for s in batch]),
         torch.utils.data.default_collate([s[2] for s in batch]),
+        torch.utils.data.default_collate([s[3] for s in batch]),
     )
+

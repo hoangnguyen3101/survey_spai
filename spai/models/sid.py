@@ -154,7 +154,7 @@ class PatchBasedMFViT(nn.Module):
         else:
             return x
 
-    def forward_batch(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_batch(self, x: torch.Tensor) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         x = utils.patchify_image(
             x,
             (self.img_patch_size, self.img_patch_size),
@@ -169,9 +169,12 @@ class PatchBasedMFViT(nn.Module):
 
         x = self.patches_attention(x)  # B x D
         x = self.norm(x)  # B x D
-        x = self.cls_head(x)  # B x 1
+        features = x  # Save features before classification head
+        logits = self.cls_head(x)  # B x 1
 
-        return x
+        if self.training:
+            return logits, features
+        return logits
 
     def forward_arbitrary_resolution_batch(
         self,
@@ -232,9 +235,12 @@ class PatchBasedMFViT(nn.Module):
         del attended
 
         x = self.norm(x)  # B x D
-        x = self.cls_head(x)  # B x 1
+        features = x  # Save features before classification head
+        logits = self.cls_head(x)  # B x 1
 
-        return x
+        if self.training:
+            return logits, features
+        return logits
 
     def forward_arbitrary_resolution_batch_with_export(
         self,

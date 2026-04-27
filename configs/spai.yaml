@@ -47,7 +47,7 @@ TRAIN:
   WEIGHT_DECAY: 0.05
   LAYER_DECAY: 0.8
   CLIP_GRAD: 1.0
-  LOSS: "bce"
+  LOSS: "bce_domain_supcont"
 TEST:
   ORIGINAL_RESOLUTION: True
 PRINT_FREQ: 100

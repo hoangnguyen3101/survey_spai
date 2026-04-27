@@ -34,6 +34,7 @@ import yacs
 import filetype
 from torch import nn
 from torch.nn import TripletMarginLoss
+from spai.models.losses import BCEDomainAwareSupCon
 from torch.utils.tensorboard import SummaryWriter
 from timm.utils import AverageMeter
 from yacs.config import CfgNode
@@ -1087,17 +1088,31 @@ def train_one_epoch(
             positive_outputs = model(positive)
             negative_outputs = model(negative)
         else:
-            samples, targets, _ = batch
+            samples, targets, _, domains = batch
             batch_size: int = samples.size(0)
             samples = samples.cuda(non_blocking=True)
             targets = targets.cuda(non_blocking=True)
+            domains = domains.cuda(non_blocking=True)
             # Forward pass each augmented view of the batch separately in order to not
             # significantly increase memory requirements.
-            outputs_views: list[torch.Tensor] = [
-                model(samples[:, i, :, :, :]) for i in range(samples.size(1))
-            ]
-            outputs: torch.Tensor = torch.stack(outputs_views, dim=1)
-            outputs = outputs if outputs.size(dim=1) > 1 else outputs.squeeze(dim=1)
+            if isinstance(criterion, BCEDomainAwareSupCon):
+                # Domain-Aware SupCon: model returns (logits, features) during training.
+                logits_views: list[torch.Tensor] = []
+                features_views: list[torch.Tensor] = []
+                for i in range(samples.size(1)):
+                    logit_i, feat_i = model(samples[:, i, :, :, :])
+                    logits_views.append(logit_i)
+                    features_views.append(feat_i)
+                outputs: torch.Tensor = torch.stack(logits_views, dim=1)
+                outputs = outputs if outputs.size(dim=1) > 1 else outputs.squeeze(dim=1)
+                # Average features across views for contrastive loss.
+                features: torch.Tensor = torch.stack(features_views, dim=1).mean(dim=1)
+            else:
+                outputs_views: list[torch.Tensor] = [
+                    model(samples[:, i, :, :, :]) for i in range(samples.size(1))
+                ]
+                outputs: torch.Tensor = torch.stack(outputs_views, dim=1)
+                outputs = outputs if outputs.size(dim=1) > 1 else outputs.squeeze(dim=1)
 
         # if mixup_fn is not None:
         #     samples, targets = mixup_fn(samples, targets)
@@ -1105,6 +1120,8 @@ def train_one_epoch(
         if config.TRAIN.ACCUMULATION_STEPS > 1:
             if isinstance(criterion, TripletMarginLoss):
                 loss = criterion(anchor_outputs, positive_outputs, negative_outputs)
+            elif isinstance(criterion, BCEDomainAwareSupCon):
+                loss = criterion(outputs.squeeze(), features, targets, domains)
             else:
                 loss = criterion(outputs, targets)
             loss = loss / config.TRAIN.ACCUMULATION_STEPS
@@ -1128,6 +1145,8 @@ def train_one_epoch(
         else:
             if isinstance(criterion, TripletMarginLoss):
                 loss = criterion(anchor_outputs, positive_outputs, negative_outputs)
+            elif isinstance(criterion, BCEDomainAwareSupCon):
+                loss = criterion(outputs.squeeze(), features, targets, domains)
             else:
                 loss = criterion(outputs.squeeze(), targets)
             optimizer.zero_grad()
@@ -1214,7 +1233,7 @@ def validate(
     predicted_scores: dict[int, tuple[float, Optional[AttentionMask]]] = {}
 
     end = time.time()
-    for idx, (images, target, dataset_idx) in enumerate(data_loader):
+    for idx, (images, target, dataset_idx, _domain) in enumerate(data_loader):
         if isinstance(images, list):
             # In case of arbitrary resolution models the batch is provided as a list of tensors.
             images = [img.cuda(non_blocking=True) for img in images]
